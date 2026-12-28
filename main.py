@@ -105,7 +105,7 @@ class Dial(Widget):
         if not t.ud["moved"]:
             for b in self.items:
                 if b.collide_point(*t.pos):
-                    App.get_running_app().run(b.text)
+                    App.get_running_app().run_command(b.text)
                     break
         return True
 
@@ -185,7 +185,7 @@ class NeoBoard(App):
                 cmds[name.strip()] = seq.strip()
         return cmds
 
-    def run(self, name):
+    def run_command(self, name):
         self.feedback()
         for step in self.all_commands()[name].split(","):
             if step.startswith("text:"):
