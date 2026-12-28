@@ -1,8 +1,10 @@
 import math
+from kivy.animation import Animation
+from kivy.properties import NumericProperty
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
-from kivy.graphics import Color, Line, Rectangle
+from kivy.graphics import Color, Line, RoundedRectangle
 from kivy.metrics import dp, sp
 from kivy.storage.jsonstore import JsonStore
 from kivy.uix.boxlayout import BoxLayout
@@ -14,6 +16,7 @@ from kivy.utils import platform
 
 from keys import CODES, COMMANDS, MEDIA, MODS, SHIFT, SHIFTED
 
+LABELS = {"BKSP": "⌫", "UP": "↑", "DOWN": "↓", "LEFT": "←", "RIGHT": "→", "ENTER": "Enter"}
 THEMES = {"Arc": (0.25, 0.9, 1, 1), "Gold": (1, 0.76, 0.25, 1), "Matrix": (0.3, 1, 0.55, 1)}
 RED = (1, 0.23, 0.27, 1)
 DEFAULTS = {"theme": "Arc", "nick": "OPERATOR", "start": "Home", "gap": 3,
@@ -22,92 +25,161 @@ DEFAULTS = {"theme": "Arc", "nick": "OPERATOR", "start": "Home", "gap": 3,
 
 
 class HudButton(Button):
+    glow = NumericProperty(0)
+
     def __init__(self, accent=None, **kw):
         super().__init__(background_normal="", background_down="",
                          background_color=(0, 0, 0, 0), font_name="DejaVuSans", **kw)
         self.accent = accent
-        self.bind(pos=self.draw, size=self.draw, state=self.draw)
+        with self.canvas.before:
+            self.halo_c = Color()
+            self.halo = Line(width=dp(2.5))
+            self.fill_c = Color()
+            self.fill = RoundedRectangle(radius=[dp(7)])
+            self.edge_c = Color()
+            self.edge = Line(width=1.1)
+        self.bind(pos=self.draw, size=self.draw, glow=self.draw, on_press=self.pulse)
+        self.draw()
+
+    def pulse(self, *_):
+        if App.get_running_app().cfg["flash"]:
+            Animation.cancel_all(self, "glow")
+            self.glow = 1
+            Animation(glow=0, duration=0.35, t="out_quad").start(self)
 
     def draw(self, *_):
-        app = App.get_running_app()
-        c = self.accent or app.color
-        lit = self.state == "down" and app.cfg["flash"]
-        self.color = (0, 0, 0, 1) if lit else c
-        self.canvas.before.clear()
-        with self.canvas.before:
-            Color(*c[:3], 1 if lit else 0.09)
-            Rectangle(pos=self.pos, size=self.size)
-            Color(*c[:3], 0.8)
-            Line(rectangle=(*self.pos, *self.size), width=1)
+        c = self.accent or App.get_running_app().color
+        g = self.glow
+        self.color = [a + (1 - a) * g for a in c[:3]] + [1]
+        box = (self.x, self.y, self.width, self.height, dp(7))
+        self.halo_c.rgba = (*c[:3], 0.45 * g)
+        self.halo.rounded_rectangle = box
+        self.fill_c.rgba = (*c[:3], 0.08 + 0.5 * g)
+        self.fill.pos, self.fill.size = self.pos, self.size
+        self.edge_c.rgba = (*c[:3], 0.55 + 0.45 * g)
+        self.edge.rounded_rectangle = box
 
 
 class Dial(Widget):
-    """Curved shortcut scroller: drag around the arc, tap to run."""
-    STEP = 28
+    """Curved shortcut scroller with momentum."""
+    STEP = 24
+    offset = NumericProperty(0)
 
     def __init__(self, names, **kw):
         super().__init__(**kw)
-        self.names, self.offset, self.items = names, 0.0, []
-        self.bind(pos=self.draw, size=self.draw)
+        self.speed, self.coast = 0.0, None
+        self.items = [HudButton(text=n, font_size=sp(12)) for n in names]
+        for b in self.items:
+            self.add_widget(b)
+        self.bind(pos=self.draw, size=self.draw, offset=self.place)
 
-    def polar(self, x, y):
-        return math.degrees(math.atan2(y - self.y, x - self.x))
+    def limit(self):
+        return max(0, ((len(self.items) - 1) // 2) * self.STEP - 60)
+
+    def angle(self, x, y):
+        return math.degrees(math.atan2((y - self.y) / max(1, self.height),
+                                       (x - self.x) / max(1, self.width)))
 
     def draw(self, *_):
         c = App.get_running_app().color
-        self.canvas.clear()
-        self.clear_widgets()
-        self.items = []
-        r = min(self.width, self.height)
-        with self.canvas:
-            Color(*c[:3], 0.45)
-            for f in (0.2, 0.4, 0.7, 0.99):
-                Line(circle=(self.x, self.y, r * f, 0, 90), width=1.2)
+        self.canvas.before.clear()
+        with self.canvas.before:
+            for f in (0.18, 0.4, 0.73, 1):
+                Color(*c[:3], 0.5 if f == 1 else 0.25)
+                Line(ellipse=(self.x - self.width * f, self.y - self.height * f,
+                              2 * f * self.width, 2 * f * self.height, 0, 90), width=1.2)
             Color(*RED)
-            end = 90 - min(90, max(5, self.offset / max(1, self.limit()) * 90))
-            Line(circle=(self.x, self.y, r * 0.3, end, min(90, end + 25)), width=dp(3))
-        for i, name in enumerate(self.names):
-            ang = 76 - (i // 2) * self.STEP + self.offset
-            if not 4 <= ang <= 86:
-                continue
-            rad = r * (0.55 if i % 2 == 0 else 0.84)
-            b = HudButton(text=name, font_size=sp(11), size=(r * 0.25, r * 0.17))
-            b.center = (self.x + rad * math.cos(math.radians(ang)),
-                        self.y + rad * math.sin(math.radians(ang)))
-            self.add_widget(b)
-            self.items.append(b)
+            self.marker = Line(width=dp(3))
+        self.place()
 
-    def limit(self):
-        return max(0, ((len(self.names) - 1) // 2) * self.STEP - 56)
+    def place(self, *_):
+        for i, b in enumerate(self.items):
+            a = 78 - (i // 2) * self.STEP + self.offset
+            f = 0.54 if i % 2 == 0 else 0.82
+            b.size = (self.width * 0.29, self.height * 0.12)
+            if -5 <= a <= 95:
+                b.center = (self.x + self.width * f * math.cos(math.radians(a)),
+                            self.y + self.height * f * math.sin(math.radians(a)))
+                b.opacity = max(0, min(1, (a + 5) / 15, (95 - a) / 15))
+            else:
+                b.opacity, b.pos = 0, (-self.width * 2, 0)
+        if hasattr(self, "marker"):
+            x = 90 - 70 * min(1, max(0, self.offset / max(1, self.limit())))
+            self.marker.ellipse = (self.x - self.width * 0.29, self.y - self.height * 0.29,
+                                   self.width * 0.58, self.height * 0.58, x - 20, x)
+
+    def move(self, value):
+        self.offset = min(self.limit(), max(0, value))
+
+    def glide(self, dt):
+        self.move(self.offset + self.speed * dt)
+        self.speed *= 0.04 ** dt
+        if abs(self.speed) < 8:
+            return False
 
     def on_touch_down(self, t):
         if not self.collide_point(*t.pos):
             return False
+        if self.coast:
+            self.coast.cancel()
         t.grab(self)
-        t.ud["a"], t.ud["o"], t.ud["moved"] = self.polar(*t.pos), self.offset, False
+        self.speed = 0
+        t.ud.update(a=self.angle(*t.pos), moved=False, time=t.time_update)
         return True
 
     def on_touch_move(self, t):
         if t.grab_current is not self:
             return False
-        if math.hypot(t.x - t.ox, t.y - t.oy) > dp(12):
+        if math.hypot(t.x - t.ox, t.y - t.oy) > dp(10):
             t.ud["moved"] = True
         if t.ud["moved"]:
-            turn = t.ud["o"] + self.polar(*t.pos) - t.ud["a"]
-            self.offset = min(self.limit(), max(0, turn))
-            self.draw()
+            a = self.angle(*t.pos)
+            turn, dt = a - t.ud["a"], max(0.008, t.time_update - t.ud["time"])
+            self.move(self.offset + turn)
+            self.speed = turn / dt
+            t.ud.update(a=a, time=t.time_update)
         return True
 
     def on_touch_up(self, t):
         if t.grab_current is not self:
             return False
         t.ungrab(self)
-        if not t.ud["moved"]:
+        if t.ud["moved"]:
+            self.coast = Clock.schedule_interval(self.glide, 1 / 60)
+        else:
             for b in self.items:
-                if b.collide_point(*t.pos):
+                if b.opacity > 0.5 and b.collide_point(*t.pos):
+                    b.pulse()
                     App.get_running_app().run_command(b.text)
                     break
         return True
+
+
+class Reactor(Widget):
+    """Rotating status rings; theme colour when linked, red when not."""
+    turn = 0
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.event = Clock.schedule_interval(self.spin, 1 / 30)
+
+    def spin(self, dt):
+        if not self.parent:
+            return False
+        app = App.get_running_app()
+        c = app.color if app.hid and app.hid.getHostName() else RED
+        self.turn = (self.turn + 60 * dt) % 360
+        r = min(self.width, self.height) * 0.45
+        x, y = self.center
+        self.canvas.clear()
+        with self.canvas:
+            for k, (f, way) in enumerate(((1, 1), (0.76, -1.6), (0.52, 2.4))):
+                Color(*c[:3], 0.9 - 0.2 * k)
+                for part in (0, 120, 240):
+                    a = self.turn * way + part
+                    Line(circle=(x, y, r * f, a, a + 80), width=dp(2.5 - 0.6 * k))
+            Color(*c[:3], 0.25 + 0.2 * math.sin(math.radians(self.turn * 3)))
+            RoundedRectangle(pos=(x - r * 0.25, y - r * 0.25), size=(r / 2, r / 2), radius=[r / 4])
 
 
 class NeoBoard(App):
@@ -118,6 +190,7 @@ class NeoBoard(App):
         if self.store.exists("cfg"):
             self.cfg.update(self.store.get("cfg"))
         self.mods, self.caps, self.fn = 0, False, False
+        self.keys, self.repeat, self.last = {}, None, None
         self.typed, self.history, self.count, self.log = "", "", 0, []
         self.hid, self.status, self.monitor = None, None, None
         Window.clearcolor = (0.01, 0.03, 0.06, 1)
@@ -222,7 +295,7 @@ class NeoBoard(App):
                 if key == "CAPS":
                     self.caps = not self.caps
             self.mods = 0
-        self.show("Keys")
+        self.refresh_keys()
 
     def preview(self, mods, key):
         if mods & ~SHIFT:
@@ -239,6 +312,33 @@ class NeoBoard(App):
             else:
                 back = {v: k for k, v in SHIFTED.items()}
                 self.typed += back[key] if shift else key
+
+    def refresh_keys(self):
+        shifted = {v: k for k, v in SHIFTED.items()}
+        for key, b in self.keys.items():
+            shown = LABELS.get(key, key.title() if len(key) > 1 else key)
+            if len(key) == 1 and key.isalpha():
+                shown = key.upper() if bool(self.mods & SHIFT) != self.caps else key
+            elif len(key) == 1 and self.mods & SHIFT:
+                shown = shifted.get(key, shown)
+            on = self.mods & MODS.get(key, 0) or (key == "FN" and self.fn) or (key == "CAPS" and self.caps)
+            b.text = shown
+            b.accent = RED if on or key in ("ESC", "ENTER") else None
+            b.draw()
+        self.tick()
+
+    def hold(self, key):
+        self.release()
+        self.press(key)
+        if key in ("BKSP", "DEL", "UP", "DOWN", "LEFT", "RIGHT"):
+            def start(dt):
+                self.repeat = Clock.schedule_interval(lambda d: self.press(key), 0.06)
+            self.repeat = Clock.schedule_once(start, 0.4)
+
+    def release(self):
+        if self.repeat:
+            self.repeat.cancel()
+            self.repeat = None
 
     # ---------- screens ----------
     def button(self, text, fn, **kw):
@@ -261,14 +361,22 @@ class NeoBoard(App):
         for p in ("Home", "Keys", "System", "Settings"):
             nav.add_widget(self.button(p, lambda p=p: self.show(p), accent=RED if p == page else None))
         root.add_widget(nav)
+        self.release()
         getattr(self, "page_" + page.lower())(root)
+        if self.cfg["flash"] and page != self.last:
+            root.opacity = 0
+            Animation(opacity=1, duration=0.22).start(root)
+        self.last = page
         if page == "Keys":
-            self.dial.offset = offset
+            self.dial.move(offset)
 
     def page_home(self, root):
         root.add_widget(self.text("Welcome, " + self.cfg["nick"], 30, size_hint_y=0.3))
         self.status = self.text("", 17)
-        root.add_widget(self.status)
+        middle = BoxLayout()
+        middle.add_widget(self.status)
+        middle.add_widget(Reactor(size_hint_x=0.4))
+        root.add_widget(middle)
         row = BoxLayout(size_hint_y=0.3, spacing=dp(8))
         row.add_widget(self.button("Pair laptop", lambda: self.hid and self.hid.pair()))
         row.add_widget(self.button("Reconnect", lambda: self.hid and self.hid.reconnect(), accent=RED))
@@ -316,23 +424,20 @@ class NeoBoard(App):
                 "CAPS:1.6 a s d f g h j k l ; ' ENTER:1.8",
                 "SHIFT:2 z x c v b n m , . / UP DEL",
                 "CTRL FN WIN ALT SPACE:5 LEFT DOWN RIGHT"]
-        labels = {"BKSP": "⌫", "UP": "↑", "DOWN": "↓", "LEFT": "←", "RIGHT": "→", "ENTER": "Enter"}
+        self.keys = {}
         for spec in rows:
             row = BoxLayout(spacing=dp(self.cfg["gap"]))
             for token in spec.split():
                 key, _, width = token.partition(":")
-                shown = labels.get(key, key.title() if len(key) > 1 else key)
-                if len(key) == 1 and key.isalpha() and bool(self.mods & SHIFT) != self.caps:
-                    shown = key.upper()
-                elif len(key) == 1 and self.mods & SHIFT:
-                    shown = {v: k for k, v in SHIFTED.items()}.get(key, shown)
-                on = self.mods & MODS.get(key, 0) or (key == "FN" and self.fn) or (key == "CAPS" and self.caps)
-                row.add_widget(self.button(shown, lambda k=key: self.press(k), font_size=sp(13),
-                                           size_hint_x=float(width or 1), accent=RED if on else None))
+                b = HudButton(font_size=sp(14), size_hint_x=float(width or 1))
+                b.bind(on_press=lambda w, k=key: self.hold(k),
+                       on_release=lambda w: self.release())
+                self.keys[key] = b
+                row.add_widget(b)
             board.add_widget(row)
         body.add_widget(board)
         root.add_widget(body)
-        self.tick()
+        self.refresh_keys()
 
     def page_settings(self, root):
         def save(key, value):
@@ -350,7 +455,7 @@ class NeoBoard(App):
             row.add_widget(self.button("%s: %s" % (label, self.cfg[key]), lambda k=key, o=opts: cycle(k, o)))
         root.add_widget(row)
         row = BoxLayout(spacing=dp(5))
-        for label, key in (("Vibrate", "vibrate"), ("Sound", "sound"), ("Flash", "flash"), ("Space clears", "clear")):
+        for label, key in (("Vibrate", "vibrate"), ("Sound", "sound"), ("Animation", "flash"), ("Space clears", "clear")):
             row.add_widget(self.button("%s: %s" % (label, "on" if self.cfg[key] else "off"),
                                        lambda k=key: cycle(k, [True, False])))
         root.add_widget(row)
